@@ -82,17 +82,20 @@ export function MealForm({ day, demo, save, meal }) {
   const [file, setFile] = useState(null);
   const [preview, setPreview] = useState('');
   const [estimate, setEstimate] = useState(null);
+  const [photoInference, setPhotoInference] = useState(null);
   const [checkedPortion, setCheckedPortion] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState('');
   const camera = useRef(null);
   const gallery = useRef(null);
   const hasPhoto = Boolean(preview || meal?.photo);
+  const needsPhotoReview = Boolean(file && !estimate?.inferredFood);
+  const awaitingApproval = Boolean(estimate?.inferredFood);
   const describe = (title, details) => [title.trim(), details.trim()].filter(Boolean).join('. ');
   const description = describe(name, notes);
 
   function clearEstimate() {
-    if (estimate && Number(kcal) === estimate.kcal) setKcal('');
+    if (estimate?.kcal != null && Number(kcal) === estimate.kcal) setKcal('');
     setEstimate(null);
     setCheckedPortion('');
     setError('');
@@ -107,6 +110,7 @@ export function MealForm({ day, demo, save, meal }) {
     try {
       setPreview(await preparePhoto(chosen, true));
       setFile(chosen);
+      setPhotoInference(null);
       clearEstimate();
     } catch (error) {
       setError(error.message);
@@ -118,14 +122,15 @@ export function MealForm({ day, demo, save, meal }) {
   async function getEstimate() {
     if (demo) {
       if (!hasPhoto && !demoHasPortion(description)) throw new Error(mealPortionMessage);
-      return bufferedEstimate({ name: name.trim() || (hasPhoto ? 'Sample photo meal' : notes.trim()), low: 360, high: 480, note: 'Sample estimate for previewing the workflow.' });
+      const sample = bufferedEstimate({ name: name.trim() || (hasPhoto ? 'Sample photo meal' : notes.trim()), low: 360, high: 480, note: 'Sample estimate for previewing the workflow.' });
+      return hasPhoto ? { ...sample, inferredFood: 'Sample photo meal', inferredPortion: 'One sample serving' } : sample;
     }
     let image = preview;
     if (!image && meal?.photo) {
       const photo = checked(await supabase.storage.from('meal-photos').download(meal.photo));
       image = await preparePhoto(photo, true);
     }
-    return askApi('estimate', { notes: description, image: image || undefined });
+    return askApi('estimate', { name, notes, image: image || undefined });
   }
 
   async function analyze() {
@@ -136,8 +141,9 @@ export function MealForm({ day, demo, save, meal }) {
       const result = await getEstimate();
       const title = name.trim() || result.name;
       setName(title);
-      setKcal(result.kcal);
+      if (!hasPhoto || kcal === '' || kcal === estimate?.kcal) setKcal(result.kcal ?? '');
       setEstimate(result);
+      if (result.inferredFood) setPhotoInference(result);
       if (!hasPhoto) setCheckedPortion(describe(title, notes));
     } catch (error) {
       setError(error.message);
@@ -153,6 +159,14 @@ export function MealForm({ day, demo, save, meal }) {
       setError('Add a photo or describe what you ate and how much.');
       return;
     }
+    if (needsPhotoReview) {
+      await analyze();
+      return;
+    }
+    if (awaitingApproval && kcal === '') {
+      setError('Enter calories to approve this meal, or update the portion details and recalculate.');
+      return;
+    }
     const form = new FormData(event.currentTarget);
     setError('');
     setBusy(kcal === '' ? 'estimatingSave' : 'save');
@@ -161,6 +175,13 @@ export function MealForm({ day, demo, save, meal }) {
       let calories = Number(kcal);
       if (kcal === '') {
         const result = await getEstimate();
+        if (result.inferredFood) {
+          setName(title || result.name);
+          setKcal(result.kcal ?? '');
+          setEstimate(result);
+          setPhotoInference(result);
+          return;
+        }
         title ||= result.name;
         calories = result.kcal;
         setName(title);
@@ -186,9 +207,9 @@ export function MealForm({ day, demo, save, meal }) {
   }
 
   return <form className="form" onSubmit={submit}>
-    <p className="meal-form-hint">Add a photo or describe what you ate and how much. Leave calories blank to estimate them when you save.</p>
+    <p className="meal-form-hint">Add a photo to review what Nourish sees, or describe what you ate and how much.</p>
     <div className="photo-picker">
-      {preview && <div className="meal-preview"><img src={preview} alt="Selected meal"/><button type="button" className="icon-button" aria-label="Remove selected photo" disabled={!!busy} onClick={() => { setFile(null); setPreview(''); clearEstimate(); }}><X size={16}/></button></div>}
+      {preview && <div className="meal-preview"><img src={preview} alt="Selected meal"/><button type="button" className="icon-button" aria-label="Remove selected photo" disabled={!!busy} onClick={() => { setFile(null); setPreview(''); setPhotoInference(null); clearEstimate(); }}><X size={16}/></button></div>}
       <div className="button-row">
         <button type="button" disabled={!!busy} className="secondary" onClick={() => camera.current.click()}><Camera size={17}/> Take photo</button>
         <button type="button" disabled={!!busy} className="secondary" onClick={() => gallery.current.click()}><ImagePlus size={17}/> Upload</button>
@@ -196,17 +217,24 @@ export function MealForm({ day, demo, save, meal }) {
       <input ref={camera} type="file" accept="image/*" capture="environment" hidden onChange={selectPhoto}/>
       <input ref={gallery} type="file" accept="image/*" hidden onChange={selectPhoto}/>
     </div>
+    {photoInference && <div className="estimate-note" role="status">
+      <strong>{demo ? 'Sample photo interpretation' : 'Groq identified'}: {photoInference.inferredFood}</strong>
+      {photoInference.inferredPortion && <p>{photoInference.inferredPortion}</p>}
+      <p>If it’s wrong, correct the meal name or portion below and recalculate before approving.</p>
+    </div>}
     <label>Meal name (optional)<input maxLength={100} value={name} disabled={!!busy} onChange={event => { setName(event.target.value); clearEstimate(); }} placeholder="e.g. Vada pav"/></label>
     <label>{hasPhoto ? 'Portion or ingredients (optional)' : 'Portion or ingredients'}<textarea value={notes} maxLength={1000} rows={2} disabled={!!busy} onChange={event => { setNotes(event.target.value); clearEstimate(); }} placeholder="e.g. two vada pav, half a katori of chutney, or 150 g of dal"/></label>
-    <button type="button" className="secondary" onClick={analyze} disabled={!!busy || !(hasPhoto || description)}><Sparkles size={17}/>{busy === 'ai' ? 'Estimating…' : 'Estimate calories'}</button>
-    {estimate && <p className="estimate-note">{estimate.low}–{estimate.high} kcal estimated. Added a {estimate.buffer} kcal buffer to the upper estimate. {estimate.note}</p>}
+    <button type="button" className="secondary" onClick={analyze} disabled={!!busy || !(hasPhoto || description)}><Sparkles size={17}/>{busy === 'ai' ? 'Checking…' : photoInference ? 'Recalculate estimate' : hasPhoto ? 'Check photo and estimate' : 'Estimate calories'}</button>
+    {estimate && (estimate.kcal == null
+      ? <p className="estimate-note">Food was identified, but calories are unclear. Add serving details and recalculate, or enter calories manually.</p>
+      : <p className="estimate-note">{estimate.low}–{estimate.high} kcal estimated. Added a {estimate.buffer} kcal buffer to the upper estimate. {estimate.note}</p>)}
     <div className="form-grid">
       <label>Meal type (optional)<select name="kind" disabled={!!busy} defaultValue={meal?.kind || 'Lunch'}>{mealKinds.map(kind => <option key={kind}>{kind}</option>)}</select></label>
       <label>Calories (optional)<input type="number" min={0} max={5000} step={1} disabled={!!busy} value={kcal} onChange={event => { setKcal(event.target.value); setError(''); }} placeholder="Estimate or enter kcal"/></label>
     </div>
     {error && <p role="alert" className="error">{error}</p>}
     {busy && <span className="sr-only" role="status">{busy === 'ai' || busy === 'estimatingSave' ? 'Estimating calories' : busy === 'save' ? 'Saving meal' : 'Preparing photo'}</span>}
-    <button className="primary" disabled={!!busy}>{busy === 'estimatingSave' ? 'Estimating calories…' : busy === 'save' ? 'Saving…' : 'Save meal'}</button>
+    <button className="primary" disabled={!!busy}>{busy === 'ai' ? 'Checking photo…' : busy === 'estimatingSave' ? 'Estimating calories…' : busy === 'save' ? 'Saving…' : needsPhotoReview ? 'Review photo' : awaitingApproval ? 'Approve & save meal' : 'Save meal'}</button>
   </form>;
 }
 

@@ -289,3 +289,4 @@ dialog::backdrop { background: #1b2e2669; }
 }
 
 .meal-form-hint { font-size: .86rem; }
+.estimate-note p { margin-top: 4px; }

@@ -13,7 +13,7 @@ test('demo accepts familiar portions in natural language', () => {
   }
 });
 
-test('estimation accepts a photo alone and validates a portion for text-only entries', async t => {
+test('estimation checks visible food before allowing corrections and validates text-only portions', async t => {
   for (const [key, value] of Object.entries({
     NEXT_PUBLIC_SUPABASE_URL: 'https://example.supabase.co',
     NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY: 'test-publishable',
@@ -25,7 +25,9 @@ test('estimation accepts a photo alone and validates a portion for text-only ent
   }
 
   const jpeg = await readFile(new URL('../public/apple.jpg', import.meta.url), 'base64');
+  const image = 'data:image/jpeg;base64,' + jpeg;
   let groqCalls = 0;
+  let photoResponse = { foodVisible: true, name: 'Apple and nuts', portion: 'One sliced apple with a handful of nuts', low: 100, high: 170 };
   t.mock.method(globalThis, 'fetch', async (url, options) => {
     const { hostname, pathname } = new URL(url);
     if (pathname === '/auth/v1/user') return Response.json({ id: 'test-user' });
@@ -36,9 +38,13 @@ test('estimation accepts a photo alone and validates a portion for text-only ent
     const message = payload.messages.at(-1).content;
     let modelResponse;
     if (Array.isArray(message)) {
-      assert.equal(message[1].image_url.url, 'data:image/jpeg;base64,' + jpeg);
-      assert.match(message[0].text, /No description supplied/);
-      modelResponse = { name: 'Apple and nuts', low: 100, high: 170 };
+      assert.equal(message[1].image_url.url, image);
+      assert.equal(message[0].text, 'Identify visible food and estimate the visible serving.');
+      modelResponse = photoResponse;
+    } else if (message.startsWith('{')) {
+      const data = JSON.parse(message);
+      assert.deepEqual(data, { inferredFood: 'Two burgers', inferredPortion: 'Two buns with fried filling', correctedName: 'Two vada pav', details: 'With chutney' });
+      modelResponse = { name: 'Vada pav', low: 480, high: 660 };
     } else if (message.includes('two vada pav')) {
       modelResponse = payload.max_completion_tokens === 100 ? { hasPortion: true } : { hasPortion: true, name: 'Vada pav', low: 480, high: 660 };
     } else {
@@ -53,9 +59,35 @@ test('estimation accepts a photo alone and validates a portion for text-only ent
   assert.equal((await post({ notes: '  ' })).status, 400);
   assert.equal(groqCalls, 0);
 
-  const photo = await post({ image: 'data:image/jpeg;base64,' + jpeg });
+  const photo = await post({ image });
   assert.equal(photo.status, 200);
-  assert.equal((await photo.json()).kcal, 230);
+  const initial = await photo.json();
+  assert.equal(initial.kcal, 230);
+  assert.equal(initial.inferredFood, 'Apple and nuts');
+  assert.equal(initial.inferredPortion, 'One sliced apple with a handful of nuts');
+
+  photoResponse = { foodVisible: false, name: 'Car' };
+  const beforeRejection = groqCalls;
+  const nonFood = await post({ image, name: 'Two vada pav', notes: 'With chutney' });
+  assert.equal(nonFood.status, 422);
+  assert.match((await nonFood.json()).error, /No food or drink/);
+  assert.equal(groqCalls, beforeRejection + 1);
+
+  photoResponse = { name: 'Unconfirmed object', low: 100, high: 200 };
+  assert.equal((await post({ image })).status, 422);
+
+  photoResponse = { foodVisible: true, name: 'Two burgers', portion: 'Two buns with fried filling', low: 500, high: 700 };
+  const corrected = await post({ image, name: 'Two vada pav', notes: 'With chutney' });
+  assert.equal(corrected.status, 200);
+  const review = await corrected.json();
+  assert.equal(review.inferredFood, 'Two burgers');
+  assert.equal(review.name, 'Two vada pav');
+  assert.equal(review.kcal, 760);
+
+  photoResponse = { foodVisible: true, name: 'Plate of snacks', portion: 'One plate' };
+  const uncertain = await post({ image });
+  assert.equal(uncertain.status, 200);
+  assert.equal((await uncertain.json()).kcal, null);
 
   const missing = await post({ notes: 'vada pav' });
   assert.equal(missing.status, 422);
